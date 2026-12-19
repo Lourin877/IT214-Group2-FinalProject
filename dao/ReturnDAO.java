@@ -79,12 +79,59 @@ public class ReturnDAO implements CrudDAO<ReturnRecord> {
         return list;
     }
 
-    /** Corrects the recorded condition/remarks and re-syncs the equipment status. */
+    /** Locks a return and its equipment while checking its current state. */
+    private ReturnState lockReturn(Connection c, int id) throws SQLException {
+        String sql = "SELECT r.transaction_id, t.equipment_id, t.status AS loan_status, "
+                   + "r.condition_on_return, e.status AS equipment_status "
+                   + "FROM returns r JOIN transactions t ON t.id = r.transaction_id "
+                   + "JOIN equipment e ON e.id = t.equipment_id WHERE r.id = ? FOR UPDATE";
+        try (PreparedStatement p = c.prepareStatement(sql)) {
+            p.setInt(1, id);
+            try (ResultSet rs = p.executeQuery()) {
+                if (!rs.next()) throw new SQLException("Return record not found.");
+                if (!"RETURNED".equals(rs.getString("loan_status")))
+                    throw new SQLException("The original loan is not marked as returned.");
+                ReturnState state = new ReturnState();
+                state.transactionId = rs.getInt("transaction_id");
+                state.equipmentId = rs.getInt("equipment_id");
+                state.condition = ReturnCondition.valueOf(rs.getString("condition_on_return"));
+                state.status = EquipmentStatus.valueOf(rs.getString("equipment_status"));
+                return state;
+            }
+        }
+    }
+
+    private static class ReturnState {
+        int transactionId;
+        int equipmentId;
+        ReturnCondition condition;
+        EquipmentStatus status;
+    }
+
+    /** Checks both later loans and any other active loan for this equipment. */
+    private boolean hasNewerOrActiveLoan(Connection c, ReturnState state) throws SQLException {
+        String sql = "SELECT id FROM transactions WHERE equipment_id = ? AND id <> ? "
+                   + "AND (id > ? OR status = 'BORROWED') LIMIT 1 FOR UPDATE";
+        try (PreparedStatement p = c.prepareStatement(sql)) {
+            p.setInt(1, state.equipmentId);
+            p.setInt(2, state.transactionId);
+            p.setInt(3, state.transactionId);
+            try (ResultSet rs = p.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    /** Keeps historical corrections separate from the equipment's current status. */
     @Override
     public void update(ReturnRecord r) throws SQLException {
         try (Connection c = DBConnection.getConnection()) {
             c.setAutoCommit(false);
             try {
+                ReturnState state = lockReturn(c, r.getId());
+                boolean newerLoan = hasNewerOrActiveLoan(c, state);
+                boolean statusMatchesReturn = state.status == state.condition.toEquipmentStatus();
+
                 try (PreparedStatement p = c.prepareStatement(
                         "UPDATE returns SET condition_on_return = ?, remarks = ? WHERE id = ?")) {
                     p.setString(1, r.getCondition().name());
@@ -92,13 +139,16 @@ public class ReturnDAO implements CrudDAO<ReturnRecord> {
                     p.setInt(3, r.getId());
                     p.executeUpdate();
                 }
-                try (PreparedStatement p = c.prepareStatement(
-                        "UPDATE equipment e JOIN transactions t ON t.equipment_id = e.id "
-                      + "JOIN returns r ON r.transaction_id = t.id SET e.status = ? "
-                      + "WHERE r.id = ? AND e.status IN ('AVAILABLE','DAMAGED','LOST')")) {
-                    p.setString(1, r.getCondition().toEquipmentStatus().name());
-                    p.setInt(2, r.getId());
-                    p.executeUpdate();
+
+                // Only the latest return may change current status, and never
+                // overwrite a status already changed by another operation.
+                if (!newerLoan && statusMatchesReturn) {
+                    try (PreparedStatement p = c.prepareStatement(
+                            "UPDATE equipment SET status = ? WHERE id = ?")) {
+                        p.setString(1, r.getCondition().toEquipmentStatus().name());
+                        p.setInt(2, state.equipmentId);
+                        p.executeUpdate();
+                    }
                 }
                 c.commit();
             } catch (SQLException ex) {
@@ -108,44 +158,30 @@ public class ReturnDAO implements CrudDAO<ReturnRecord> {
         }
     }
 
-    /** Undoes a return (data-entry mistake): the loan becomes active again. */
+    /** Undoes only the latest return if the equipment has not changed since then. */
     @Override
     public void delete(int id) throws SQLException {
         try (Connection c = DBConnection.getConnection()) {
             c.setAutoCommit(false);
             try {
-                int txnId, equipmentId;
-                try (PreparedStatement p = c.prepareStatement(
-                        "SELECT r.transaction_id, t.equipment_id FROM returns r "
-                      + "JOIN transactions t ON t.id = r.transaction_id WHERE r.id = ?")) {
-                    p.setInt(1, id);
-                    try (ResultSet rs = p.executeQuery()) {
-                        if (!rs.next()) throw new SQLException("Return record not found.");
-                        txnId = rs.getInt(1);
-                        equipmentId = rs.getInt(2);
-                    }
-                }
-                try (PreparedStatement p = c.prepareStatement(
-                        "SELECT COUNT(*) FROM transactions WHERE equipment_id = ? AND status = 'BORROWED'")) {
-                    p.setInt(1, equipmentId);
-                    try (ResultSet rs = p.executeQuery()) {
-                        rs.next();
-                        if (rs.getInt(1) > 0)
-                            throw new SQLException("Cannot undo: this equipment has been borrowed again.");
-                    }
-                }
+                ReturnState state = lockReturn(c, id);
+                if (hasNewerOrActiveLoan(c, state))
+                    throw new SQLException("Cannot undo: this equipment has been borrowed again.");
+                if (state.status != state.condition.toEquipmentStatus())
+                    throw new SQLException("Cannot undo: equipment status has changed since the return.");
+
                 try (PreparedStatement p = c.prepareStatement("DELETE FROM returns WHERE id = ?")) {
                     p.setInt(1, id);
                     p.executeUpdate();
                 }
                 try (PreparedStatement p = c.prepareStatement(
                         "UPDATE transactions SET status = 'BORROWED' WHERE id = ?")) {
-                    p.setInt(1, txnId);
+                    p.setInt(1, state.transactionId);
                     p.executeUpdate();
                 }
                 try (PreparedStatement p = c.prepareStatement(
                         "UPDATE equipment SET status = 'BORROWED' WHERE id = ?")) {
-                    p.setInt(1, equipmentId);
+                    p.setInt(1, state.equipmentId);
                     p.executeUpdate();
                 }
                 c.commit();
