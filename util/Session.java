@@ -9,4 +9,5 @@ public final class Session {
     public static void logout() { current = null; }
     public static User get() { return current; }
     public static boolean isAdmin() { return current != null && current.isAdmin(); }
+    
 }
