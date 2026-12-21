@@ -1,13 +1,9 @@
 package util;
 
 import java.awt.*;  
-
 import java.sql.SQLException;
-
 import java.sql.SQLIntegrityConstraintViolationException;
-
 import javax.swing.*;
-
 import javax.swing.table.*;
 
 public final class UI {

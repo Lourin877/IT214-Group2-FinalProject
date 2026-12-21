@@ -3,6 +3,7 @@ package util;
 import model.User;
 
 public final class Session {
+    
     private static User current;
     private Session() { }
     public static void login(User u) { current = u; }
